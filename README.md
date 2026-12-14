@@ -22,11 +22,15 @@ maze by wall density:
 - A short bidirectional **probe** runs before the bit search to finish
   tiny/close mazes and to detect a walled-in pocket at either end
   without scanning the whole grid.
+- **Corridor chain-walking**: a single-cell frontier is walked directly
+  through forced corridor cells (straight horizontal runs skipped in
+  bulk with C-level scans), so serpentine/spiral mazes solve in one
+  walk instead of thousands of one-cell BFS levels.
 
 See [STRATEGY.md](STRATEGY.md) for measurements and rationale.
 
 Local verification: public examples 3/3 (`grade-local`, 100/100);
-900 generated mazes checked against a reference BFS; a simulated
-12-test suite (~250,000 cells per test) runs in ~136 ms total locally.
+900 + 604 generated mazes checked against a reference BFS; a simulated
+12-test suite (~250,000 cells per test) runs in ~60 ms total locally.
 
 License: MIT.

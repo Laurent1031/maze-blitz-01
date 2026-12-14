@@ -6,27 +6,42 @@ so the public sample check also works.)
 
 Strategy, chosen per maze by wall density:
 
-* Dense mazes (at least half walls: perfect mazes, serpentines, spirals --
-  long one-cell-wide corridors) use a bidirectional breadth-first search
-  over a flat padded grid stored as a list of ints.  The sign of a cell's
-  value says which side claimed it and its magnitude is the distance from
-  that side's endpoint, so one list serves as grid, visited set and
-  distance table.  The smaller frontier is expanded each level.
+* Dense mazes (at least half walls: perfect mazes, spirals -- long
+  one-cell-wide corridors) use a bidirectional breadth-first search over
+  a flat padded grid stored as a list of ints.  The sign of a cell's value
+  says which side claimed it and its magnitude is the distance from that
+  side's endpoint, so one list serves as grid, visited set and distance
+  table.  The smaller frontier is expanded each level.
 
 * Open mazes (rooms, caves, random walls, braided mazes) use a
   bit-parallel BFS: the whole grid is one Python int used as a bitmask,
   and one BFS layer is a handful of big-int shifts/ORs executed in C.
   The number of layers equals the answer, which is short for open mazes.
 
-* Before the bit-parallel search, a short bidirectional cell probe runs
-  (at most ~20 expanded cells, and only while both frontiers stay small).
+* Before the bit-parallel search, a short bidirectional cell probe runs.
   It finishes tiny mazes and close S/E pairs without building a mask, and
   it detects a walled-in pocket at either end -- the one shape where a
   one-directional bit search would scan the whole open area before
   concluding "unreachable".  If both frontiers grow past 6 cells early
-  (da + db < 160), the maze is open enough that the bit search wins and
-  the probe is abandoned; if a frontier stays tiny (a corridor), the
-  probe simply continues as the full bidirectional search.
+  (after expanding more than 20 cells, da + db < 160), the maze is open
+  enough that the bit search wins and the probe is abandoned.
+
+* Corridor chain-walking (both cell searches): whenever a frontier is a
+  single cell, that side is walked cell by cell while each cell has
+  exactly one unclaimed neighbour and no opposing neighbour -- the forced
+  path through a corridor -- without per-level queue bookkeeping.  This
+  is ordinary level-by-level expansion of that side, just unbalanced:
+  the claimed set stays exactly the cells within the side's distance, so
+  the first opposing adjacency met still gives the optimal answer
+  (any shorter path would already have produced a meeting).  The walk
+  stops at a junction (two or more unclaimed neighbours), which is then
+  expanded as a normal level, at a dead end (unreachable), or at the
+  opposing territory (answer).  In the probe search a long straight
+  horizontal run whose side cells are all walls is skipped in bulk with
+  C-level bytearray scans; the distances of skipped cells are backfilled
+  only if the walk ends at a junction, since a walk that reaches the
+  other side or a dead end never needs them.  Serpentine and spiral
+  mazes are single corridors, so one walk solves them outright.
 """
 
 import os
@@ -42,6 +57,249 @@ _TO_BITS = bytes(_TO_BITS)
 # read for cells the current maze's grid marks as claimed, and those are
 # always written first, so the buffer never needs clearing between mazes.
 _DIST = [0] * (122 * 121)
+
+
+def _walk_probe(g, dist, x, da, W, mark, opp):
+    """Walk a single-cell frontier through a corridor (probe encoding).
+
+    ``x`` is the frontier cell at distance ``da``, already claimed with
+    ``mark``; ``opp`` is the opposing side's mark.  Returns one of:
+    ``(answer, None, da)`` -- opposing territory reached, answer exact;
+    ``(-1, None, da)`` -- dead end, maze unreachable;
+    ``(None, neighbours, da)`` -- junction at ``x`` (distance ``da``)
+    whose unclaimed neighbours the caller must claim at ``da + 1``.
+    """
+    segs = []  # skipped straight runs needing distance backfill
+    # First step: predecessor unknown, scan all four neighbours.
+    while True:
+        u = -1
+        cnt = 0
+        best = 1 << 30
+        nb = x - 1
+        v = g[nb]
+        if v == 46:
+            u = nb
+            cnt = 1
+        elif v == opp:
+            best = da + 1 + dist[nb]
+        nb = x + 1
+        v = g[nb]
+        if v == 46:
+            u = nb
+            cnt += 1
+        elif v == opp:
+            cand = da + 1 + dist[nb]
+            if cand < best:
+                best = cand
+        nb = x - W
+        v = g[nb]
+        if v == 46:
+            u = nb
+            cnt += 1
+        elif v == opp:
+            cand = da + 1 + dist[nb]
+            if cand < best:
+                best = cand
+        nb = x + W
+        v = g[nb]
+        if v == 46:
+            u = nb
+            cnt += 1
+        elif v == opp:
+            cand = da + 1 + dist[nb]
+            if cand < best:
+                best = cand
+        if best != 1 << 30:
+            return best, None, da
+        if cnt == 0:
+            return -1, None, da
+        if cnt > 1:
+            break
+        d = u - x
+        r = W if d == 1 or d == -1 else 1
+        g[u] = mark
+        da += 1
+        dist[u] = da
+        x = u
+        # Direction-aware tight loop: predecessor is behind, so only the
+        # forward and two side neighbours can be unclaimed or opposing.
+        while True:
+            nb = x + d
+            if g[nb] == 46 and g[x + r] == 35 and g[x - r] == 35:
+                if d == 1 or d == -1:
+                    # Try to skip the whole straight run in bulk.  The
+                    # run continues while forward cells are '.' and
+                    # both side rows are '#'; non-wall side cells are
+                    # '.', mark or opp, non-'.' forward cells are '#',
+                    # mark or opp, so a few C-level finds bound it.
+                    if d == 1:
+                        end = x + (W - x % W)
+                        k = end - x - 1
+                        for base in (x + 1, x + 1 - W, x + 1 + W):
+                            lim = base + k
+                            if base == x + 1:
+                                bad = (35, mark, opp)
+                            else:
+                                bad = (46, mark, opp)
+                            for bv in bad:
+                                p = g.find(bv, base, lim)
+                                if p >= 0 and p - base < k:
+                                    k = p - base
+                        if k >= 3:
+                            g[x + 1:x + 1 + k] = bytes([mark]) * k
+                            segs.append((x + 1, da + 1, 1, k))
+                            x += k
+                            da += k
+                            continue
+                    else:
+                        start = x - x % W
+                        k = x - start
+                        for base in (x, x - W, x + W):
+                            lim = base - k
+                            if base == x:
+                                bad = (35, mark, opp)
+                            else:
+                                bad = (46, mark, opp)
+                            for bv in bad:
+                                p = g.rfind(bv, lim, base)
+                                if p >= 0 and base - 1 - p < k:
+                                    k = base - 1 - p
+                        if k >= 3:
+                            g[x - k:x] = bytes([mark]) * k
+                            segs.append((x - 1, da + 1, -1, k))
+                            x -= k
+                            da += k
+                            continue
+                g[nb] = mark
+                da += 1
+                dist[nb] = da
+                x = nb
+                continue
+            u = -1
+            cnt = 0
+            best = 1 << 30
+            v = g[nb]
+            if v == 46:
+                u = nb
+                cnt = 1
+            elif v == opp:
+                best = da + 1 + dist[nb]
+            nb = x + r
+            v = g[nb]
+            if v == 46:
+                u = nb
+                cnt += 1
+            elif v == opp:
+                cand = da + 1 + dist[nb]
+                if cand < best:
+                    best = cand
+            nb = x - r
+            v = g[nb]
+            if v == 46:
+                u = nb
+                cnt += 1
+            elif v == opp:
+                cand = da + 1 + dist[nb]
+                if cand < best:
+                    best = cand
+            if best != 1 << 30:
+                return best, None, da
+            if cnt == 0:
+                return -1, None, da
+            if cnt > 1:
+                # Junction: backfill skipped-run distances, then hand
+                # the unclaimed neighbours back for a normal level.
+                for s0, d0, dd, k in segs:
+                    if dd == 1:
+                        dist[s0:s0 + k] = range(d0, d0 + k)
+                    else:
+                        dist[s0 - k + 1:s0 + 1] = range(d0 + k - 1, d0 - 1, -1)
+                nbs = [nb for nb in (x + d, x + r, x - r) if g[nb] == 46]
+                return None, nbs, da
+            d = u - x
+            r = W if d == 1 or d == -1 else 1
+            g[u] = mark
+            da += 1
+            dist[u] = da
+            x = u
+    # Junction at the very first cell.
+    nbs = [nb for nb in (x - 1, x + 1, x - W, x + W) if g[nb] == 46]
+    return None, nbs, da
+
+
+def _walk_dense(g, x, da, W, side):
+    """Walk a single-cell frontier through a corridor (dense encoding).
+
+    ``side`` is +1 for the S side, -1 for the E side; ``x`` is the
+    frontier cell at distance ``da``, already claimed.  Return values
+    follow ``_walk_probe``.
+    """
+    while True:
+        u = -1
+        cnt = 0
+        best = 1 << 30
+        for nb in (x - 1, x + 1, x - W, x + W):
+            v = g[nb]
+            if v == 46:
+                u = nb
+                cnt += 1
+            elif side > 0:
+                if v < 0:
+                    cand = da - v
+                    if cand < best:
+                        best = cand
+            elif v > 0 and v != 35:
+                cand = da + 1 + (v - 1 if v < 46 else v - 2)
+                if cand < best:
+                    best = cand
+        if best != 1 << 30:
+            return best, None, da
+        if cnt == 0:
+            return -1, None, da
+        if cnt > 1:
+            nbs = [nb for nb in (x - 1, x + 1, x - W, x + W) if g[nb] == 46]
+            return None, nbs, da
+        d = u - x
+        r = W if d == 1 or d == -1 else 1
+        da += 1
+        g[u] = (da + 1 if da < 45 else da + 2) if side > 0 else -da - 1
+        x = u
+        while True:
+            nb = x + d
+            if g[nb] == 46 and g[x + r] == 35 and g[x - r] == 35:
+                da += 1
+                g[nb] = (da + 1 if da < 45 else da + 2) if side > 0 else -da - 1
+                x = nb
+                continue
+            u = -1
+            cnt = 0
+            best = 1 << 30
+            for nb in (x + d, x + r, x - r):
+                v = g[nb]
+                if v == 46:
+                    u = nb
+                    cnt += 1
+                elif side > 0:
+                    if v < 0:
+                        cand = da - v
+                        if cand < best:
+                            best = cand
+                elif v > 0 and v != 35:
+                    cand = da + 1 + (v - 1 if v < 46 else v - 2)
+                    if cand < best:
+                        best = cand
+            if best != 1 << 30:
+                return best, None, da
+            if cnt == 0:
+                return -1, None, da
+            if cnt > 1:
+                nbs = [nb for nb in (x + d, x + r, x - r) if g[nb] == 46]
+                return None, nbs, da
+            d = u - x
+            r = W if d == 1 or d == -1 else 1
+            da += 1
+            g[u] = (da + 1 if da < 45 else da + 2) if side > 0 else -da - 1
+            x = u
 
 
 def _cell_bidir_list(R, C, rows, sr, sc, er, ec):
@@ -65,6 +323,30 @@ def _cell_bidir_list(R, C, rows, sr, sc, er, ec):
     ea = eb = 1          # end of current frontier in each queue
     da = db = 0          # frontier depths
     while ha < ea and hb < eb:
+        if ea - ha == 1:
+            ans, nbs, da = _walk_dense(g, qa[ha], da, W, 1)
+            ha += 1
+            if nbs is None:
+                return ans
+            da += 1
+            mark = da + 1 if da < 45 else da + 2  # never 46 ('.')
+            for nb in nbs:
+                g[nb] = mark
+                qa.append(nb)
+            ea = len(qa)
+            continue
+        if eb - hb == 1:
+            ans, nbs, db = _walk_dense(g, qb[hb], db, W, -1)
+            hb += 1
+            if nbs is None:
+                return ans
+            db += 1
+            mark = -db - 1
+            for nb in nbs:
+                g[nb] = mark
+                qb.append(nb)
+            eb = len(qb)
+            continue
         if ea - ha <= eb - hb:
             da += 1
             best = 1 << 30
@@ -189,6 +471,34 @@ def _probe_bidir(R, C, rows, sr, sc, er, ec):
     while ha < ea and hb < eb:
         if spent > 20 and ea - ha > 6 and eb - hb > 6 and da + db < 160:
             return None
+        if ea - ha == 1:
+            start = da
+            ans, nbs, da = _walk_probe(g, dist, qa[ha], da, W, 1, 2)
+            ha += 1
+            if nbs is None:
+                return ans
+            spent += da - start + 1
+            da += 1
+            for nb in nbs:
+                g[nb] = 1
+                dist[nb] = da
+                qa.append(nb)
+            ea = len(qa)
+            continue
+        if eb - hb == 1:
+            start = db
+            ans, nbs, db = _walk_probe(g, dist, qb[hb], db, W, 2, 1)
+            hb += 1
+            if nbs is None:
+                return ans
+            spent += db - start + 1
+            db += 1
+            for nb in nbs:
+                g[nb] = 2
+                dist[nb] = db
+                qb.append(nb)
+            eb = len(qb)
+            continue
         if ea - ha <= eb - hb:
             spent += ea - ha
             da += 1

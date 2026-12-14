@@ -54,6 +54,42 @@ batch in C, each maze's rows stay as `bytes`, and S/E/wall-count come from
    the `da + db < 160` condition also stops a late switch to the bit
    search when the answer is already known to be long.
 
+## Corridor chain-walking
+
+Both cell searches share one observation: a single-cell frontier in a
+corridor maze expands to exactly one new cell per level for hundreds or
+thousands of levels, and the per-level queue bookkeeping then costs as
+much as the search itself. So whenever a frontier is a single cell, that
+side is walked directly: while the current cell has exactly one
+unclaimed neighbour and no opposing neighbour, claim it and move on,
+checking only the forward and side neighbours (the predecessor is
+behind). The walk stops at a junction (≥2 unclaimed neighbours, expanded
+as a normal level), a dead end (unreachable), or opposing territory
+(answer).
+
+Correctness is the ordinary bidirectional invariant, just unbalanced:
+each side still expands level by level, so its claimed set is exactly
+the cells within its current distance. If a path shorter than the first
+meeting candidate existed, some cell on it would already be claimed by
+both sides, and the second claim would have detected the meeting
+earlier. Serpentine and spiral mazes are single corridors, so one walk
+from S reaches E outright and the other side never expands.
+
+In the probe search, a straight horizontal run whose side cells are all
+walls is skipped in bulk: a few C-level `bytearray.find`/`rfind` scans
+bound the run (forward cells `.`, side rows `#`), the run is claimed
+with one slice assignment, and its distances are backfilled from a
+recorded segment only if the walk ends at a junction — a walk that
+reaches the other side or a dead end never needs them.
+
+Measured on the simulated 12-test suite below, interleaved min-of-9:
+v1 99–101 ms total in-process, v2 with chain-walking 59–60 ms
+(−41%); the serpentine test drops from ~39–42 ms to ~8 ms. Probe
+give-up parameters (frontier > 6, spent > 20, da + db < 160) and the
+50% density gate were re-swept and kept: earlier give-up bought ~1–3%
+on the suite at the price of abandoning pocket detection sooner, which
+is the asymmetric risk on the hidden pocket test.
+
 ## Why these thresholds
 
 Measured locally (Python 3.12, shared VM; grader is slower but the
@@ -78,12 +114,16 @@ bit-parallel BFS and hybrids:
 - 900 generated mazes (random walls at several densities, perfect,
   braided, serpentine, rooms, caves, pockets; sizes 2×2 up to 40×40 in
   the random sweep, larger in the suite) checked against a slow
-  reference BFS: all match.
+  reference BFS: all match. A further 604-maze stress sweep (spirals
+  and serpentines in both orientations up to 119×119, perfect/braided,
+  rooms, caves, pockets up to 25×25, long straight corridors opening
+  into rooms) also matches the reference everywhere.
 - A simulated 12-test suite mirroring the described hidden shapes
-  (each ≤ ~250,000 cells) runs in ~136 ms total in-process locally;
-  the heaviest single test (39 serpentines) is ~52 ms in-process,
-  ~92 ms as a subprocess including interpreter startup — far under the
-  0.75 s per-test cap even allowing for a several-times-slower grader.
+  (each ≤ ~250,000 cells) runs in ~60 ms total in-process locally
+  (v1: ~100 ms on the same machine); the heaviest single test is now
+  perfect/braided at ~16 ms in-process, ~43 ms as a subprocess
+  including interpreter startup — far under the 0.75 s per-test cap
+  even allowing for a several-times-slower grader.
 
 ## I/O
 
